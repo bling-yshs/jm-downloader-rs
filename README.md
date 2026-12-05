@@ -73,7 +73,6 @@ docker run -d \
 | `-e JM_PASSWORD` | JMComic 密码（必需） |
 | `-e TZ` | 时区设置（可选，默认 UTC） |
 | `-e JM_API_DOMAIN` | API 域名（可选） |
-| `-e JM_IMAGE_DOMAIN` | 图片域名（可选） |
 | `-e JM_IMG_CONCURRENCY` | 并发下载数（可选，默认 32） |
 | `-e JM_TASK_CONCURRENCY` | 同时执行的下载任务数（可选，默认 1） |
 | `-e JM_TASK_QUEUE_CAPACITY` | 最大排队任务数（可选，默认 100） |

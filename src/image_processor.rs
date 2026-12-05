@@ -2,7 +2,6 @@ use bytes::Bytes;
 use image::{ImageFormat, RgbImage};
 use jm_downloader_rs::AppError;
 use printpdf::{Image as PdfImage, ImageTransform, Mm, PdfDocument};
-use reqwest_middleware::ClientWithMiddleware;
 use std::fs::File;
 use std::io::{BufWriter, Read};
 use std::path::{Path, PathBuf};
@@ -13,82 +12,7 @@ use std::time::Duration;
 
 type Result<T> = std::result::Result<T, AppError>;
 
-const IMG_BODY_READ_MAX_RETRIES: usize = 3;
-const IMG_BODY_READ_BACKOFF_MS: u64 = 200;
-const IMG_BODY_READ_MAX_BACKOFF_MS: u64 = 2_000;
 const PDF_DPI: f32 = 300.0;
-
-/// 从URL下载图片
-pub async fn download_image(client: &ClientWithMiddleware, url: &str) -> Result<Bytes> {
-    let mut retries = 0;
-    let mut backoff = Duration::from_millis(IMG_BODY_READ_BACKOFF_MS);
-
-    loop {
-        let response = client
-            .get(url)
-            .header("user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36")
-            .header("referer", "https://www.jmcomic.me/")
-            .send()
-            .await
-            .map_err(|e| AppError::Internal(format!(
-                "发送请求到 {} 失败: {} (is_timeout: {}, is_connect: {}, is_body: {}, is_decode: {})",
-                url,
-                e,
-                e.is_timeout(),
-                e.is_connect(),
-                e.is_body(),
-                e.is_decode()
-            )))?;
-
-        // 检查HTTP状态码
-        let status = response.status();
-        if !status.is_success() {
-            return Err(AppError::Internal(format!(
-                "从 {} 下载图片失败: HTTP状态码 {} ({})",
-                url,
-                status.as_u16(),
-                status.canonical_reason().unwrap_or("未知错误")
-            )));
-        }
-
-        match response.bytes().await {
-            Ok(bytes) => return Ok(bytes),
-            Err(e) => {
-                let err_msg = format!(
-                    "从 {} 读取响应字节失败: {} (is_timeout: {}, is_connect: {}, is_body: {}, is_decode: {})",
-                    url,
-                    e,
-                    e.is_timeout(),
-                    e.is_connect(),
-                    e.is_body(),
-                    e.is_decode()
-                );
-
-                if retries >= IMG_BODY_READ_MAX_RETRIES {
-                    return Err(AppError::Internal(format!(
-                        "{} (已重试{}次)",
-                        err_msg, retries
-                    )));
-                }
-
-                retries += 1;
-                warn!(
-                    "{}，将在 {}ms 后重试 ({}/{})",
-                    err_msg,
-                    backoff.as_millis(),
-                    retries,
-                    IMG_BODY_READ_MAX_RETRIES
-                );
-                tokio::time::sleep(backoff).await;
-                let next_backoff = backoff.checked_mul(2).unwrap_or(backoff);
-                backoff = std::cmp::min(
-                    next_backoff,
-                    Duration::from_millis(IMG_BODY_READ_MAX_BACKOFF_MS),
-                );
-            }
-        }
-    }
-}
 
 /// 将图片块拼接回原图
 /// 这会还原JMComic应用的打乱效果

@@ -5,6 +5,7 @@ mod config;
 mod domain_selector;
 mod global_client;
 mod handlers;
+mod image_cdn;
 mod image_processor;
 mod jm_client;
 mod models;
@@ -46,6 +47,7 @@ async fn rocket() -> _ {
     info!("全局 JmClient 已创建并完成初始登录");
     let task_manager = TaskManager::new(&config, global_client.clone())
         .expect("Failed to initialize task manager");
+    task_manager.init_image_cdn().await;
     std::fs::create_dir_all("download").expect("创建下载目录失败");
 
     let cors = CorsOptions::default()

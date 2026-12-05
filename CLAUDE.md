@@ -19,7 +19,6 @@ JM_USERNAME=your_username
 JM_PASSWORD=your_password
 # 可选配置
 # JM_API_DOMAIN=www.cdnhth.cc
-# JM_IMAGE_DOMAIN=cdn-msp2.jmapiproxy2.cc
 # JM_IMG_CONCURRENCY=32
 ```
 
@@ -31,7 +30,8 @@ JM_PASSWORD=your_password
 - **jm_client.rs**: JMComic API 客户端，处理登录、获取漫画/章节信息、token 生成和数据解密
 - **global_client.rs**: 全局客户端管理器，提供线程安全的客户端访问和自动会话管理（会话失效时自动重新登录）
 - **handlers.rs**: API 路由处理器，实现漫画图片下载和类型查询接口
-- **image_processor.rs**: 图片处理模块，负责下载、拼接打乱的图片块、格式转换
+- **image_cdn.rs**: 图片 CDN 线路池，负责 CDN 测速、选线、故障切换和图片下载
+- **image_processor.rs**: 图片处理模块，负责拼接打乱的图片块、格式转换
 - **models.rs**: 数据模型定义（请求/响应结构）
 - **config.rs**: 环境变量加载
 - **lib.rs**: 统一响应结构和错误处理
@@ -71,9 +71,18 @@ JM_PASSWORD=your_password
 1. 获取漫画信息和章节列表
 2. 并行获取每个章节的详细信息和 `scramble_id`
 3. 创建下载目录 `./download/{comic_id}/{chapter_id}/`
-4. 并发下载所有图片（受 `img_concurrency` 限制）
+4. 并发下载所有图片（受 `img_concurrency` 限制），见下方图片 CDN 选线
 5. 根据 `block_num` 还原打乱的图片
 6. 保存为 PNG 格式（GIF 除外）
+
+### 图片 CDN 选线
+
+1. 启动时探测各 API 线路的 `/setting`，收集返回的 `img_host` 并去重
+2. 请求各 CDN 的 `/media/users/nopic-.gif` 测速，按延迟保留最快的三条；全部不可用时使用备用 CDN
+3. 所有图片共享线路池，每次请求时使用当前首选 CDN 拼接地址
+4. 请求失败（网络错误、非 404 的异常状态码、非图片内容）时将该 CDN 移出线路池，并中断所有仍在使用它的请求，统一改用下一条 CDN
+5. 线路池耗尽后重新测速（并发触发只执行一次）；单张图片在重新测速后再次耗尽线路池则记为失败
+6. HTTP 404 表示图片不存在，直接记为失败，不切换线路
 
 ### 错误处理
 

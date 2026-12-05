@@ -21,6 +21,14 @@ const HOST_CONFIG_SECRET: &str = "diosfjckwpqpdfjkvnqQjsik";
 const FALLBACK_BASE: &str = "https://www.cdnhjk.net";
 const PROBE_CONCURRENCY: usize = 6;
 
+/// 一条可用的 API 线路及其 setting 接口下发的图片 CDN。
+pub struct ApiEndpoint {
+    /// API 主机名。
+    pub domain: String,
+    /// setting 接口返回的图片 CDN 主机名。
+    pub image_host: Option<String>,
+}
+
 /// 使用指定域名，或获取远程候选列表并按业务响应耗时排序。
 ///
 /// # 参数
@@ -36,7 +44,18 @@ pub async fn select_api_domains(configured: Option<&str>) -> Result<Vec<String>>
         info!("使用指定的 JM API 域名: {}", domain);
         return Ok(vec![domain.to_owned()]);
     }
+    Ok(probe_api_endpoints()
+        .await?
+        .into_iter()
+        .map(|endpoint| endpoint.domain)
+        .collect())
+}
 
+/// 获取远程候选列表，探测各线路的 setting 接口并按耗时排序。
+///
+/// # 返回
+/// 返回非空的可用线路列表；全部候选和备用线路不可用时返回错误。
+pub async fn probe_api_endpoints() -> Result<Vec<ApiEndpoint>> {
     info!("开始获取并探测 JM API 候选域名");
     let client = Client::builder()
         .timeout(Duration::from_secs(5))
@@ -87,7 +106,7 @@ pub async fn select_api_domains(configured: Option<&str>) -> Result<Vec<String>>
     }
 
     warn!("JM 自动选线未找到可用线路，探测备用域名 {}", FALLBACK_BASE);
-    probe_domain(&client, FALLBACK_BASE)
+    let (_, image_host) = probe_domain(&client, FALLBACK_BASE)
         .await
         .map_err(|error| {
             AppError::Internal(format!(
@@ -96,9 +115,30 @@ pub async fn select_api_domains(configured: Option<&str>) -> Result<Vec<String>>
             ))
         })?;
     info!("选中 JM API 备用域名: {}", FALLBACK_BASE);
-    Ok(vec![FALLBACK_BASE
-        .trim_start_matches("https://")
-        .to_owned()])
+    Ok(vec![ApiEndpoint {
+        domain: FALLBACK_BASE.trim_start_matches("https://").to_owned(),
+        image_host,
+    }])
+}
+
+/// 将 setting 下发的图片地址规范化为主机名。
+///
+/// # 参数
+/// - `raw`: 可能带协议前缀或末尾斜杠的图片地址。
+///
+/// # 返回
+/// 返回主机名，地址无效时返回空。
+fn normalize_image_host(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    let host = raw
+        .strip_prefix("https://")
+        .or_else(|| raw.strip_prefix("http://"))
+        .unwrap_or(raw);
+    let url = reqwest::Url::parse(&format!("https://{}", host)).ok()?;
+    if url.path() != "/" || url.query().is_some() || !url.username().is_empty() {
+        return None;
+    }
+    url.host_str().map(str::to_owned)
 }
 
 /// 解密远程域名配置，筛选 HTTPS 主机地址并去重。
@@ -159,8 +199,8 @@ fn decode_api_domains(body: &str) -> Result<Vec<String>> {
 /// - `domains`: 待探测的候选基础地址。
 ///
 /// # 返回
-/// 返回按耗时排序的可用主机名列表，全部失败时返回空列表。
-async fn rank_domains(client: &Client, domains: Vec<String>) -> Vec<String> {
+/// 返回按耗时排序的可用线路列表，全部失败时返回空列表。
+async fn rank_domains(client: &Client, domains: Vec<String>) -> Vec<ApiEndpoint> {
     let mut pending = domains.into_iter();
     let mut probes = JoinSet::new();
     let mut available = Vec::new();
@@ -179,22 +219,25 @@ async fn rank_domains(client: &Client, domains: Vec<String>) -> Vec<String> {
             break;
         };
         match result {
-            Ok((domain, Ok(elapsed))) => {
+            Ok((domain, Ok((elapsed, image_host)))) => {
                 info!(
                     "JM API 线路 {} 可用，耗时 {} ms",
                     domain,
                     elapsed.as_millis()
                 );
-                available.push((domain, elapsed));
+                available.push((domain, elapsed, image_host));
             }
             Ok((domain, Err(error))) => warn!("JM API 线路 {} 探测失败: {}", domain, error),
             Err(error) => warn!("JM API 线路探测任务失败: {}", error),
         }
     }
-    available.sort_by_key(|(_, elapsed)| *elapsed);
+    available.sort_by_key(|(_, elapsed, _)| *elapsed);
     available
         .into_iter()
-        .map(|(domain, _)| domain.trim_start_matches("https://").to_owned())
+        .map(|(domain, _, image_host)| ApiEndpoint {
+            domain: domain.trim_start_matches("https://").to_owned(),
+            image_host,
+        })
         .collect()
 }
 
@@ -205,8 +248,8 @@ async fn rank_domains(client: &Client, domains: Vec<String>) -> Vec<String> {
 /// - `base`: 候选域名的完整基础地址。
 ///
 /// # 返回
-/// 返回有效业务响应的完整请求耗时；状态异常或响应无效时返回错误。
-async fn probe_domain(client: &Client, base: &str) -> Result<Duration> {
+/// 返回有效业务响应的完整请求耗时及下发的图片 CDN；状态异常或响应无效时返回错误。
+async fn probe_domain(client: &Client, base: &str) -> Result<(Duration, Option<String>)> {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|e| AppError::Internal(format!("系统时间异常: {}", e)))?
@@ -247,7 +290,12 @@ async fn probe_domain(client: &Client, base: &str) -> Result<Duration> {
     if !data.is_object() {
         return Err(AppError::Internal("setting 数据格式无效".to_string()));
     }
-    Ok(started.elapsed())
+    let elapsed = started.elapsed();
+    let image_host = data
+        .get("img_host")
+        .and_then(Value::as_str)
+        .and_then(normalize_image_host);
+    Ok((elapsed, image_host))
 }
 
 /// 解密采用 AES-256-ECB 和 PKCS#7 填充的 Base64 JSON 数据。

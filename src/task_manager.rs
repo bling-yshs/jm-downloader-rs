@@ -1,8 +1,8 @@
 use crate::config::Config;
 use crate::global_client::GlobalJmClient;
+use crate::image_cdn::ImageCdnPool;
 use crate::image_processor::{
-    compress_pdf_with_gs, create_download_dir, download_image, merge_images_to_pdf,
-    process_and_save_image,
+    compress_pdf_with_gs, create_download_dir, merge_images_to_pdf, process_and_save_image,
 };
 use crate::jm_client::calculate_block_num;
 use crate::models::{
@@ -13,10 +13,6 @@ use crate::models::{
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use chrono_tz::Asia::Shanghai;
 use jm_downloader_rs::AppError;
-use reqwest_middleware::{ClientBuilder, ClientWithMiddleware};
-use reqwest_retry::{
-    policies::ExponentialBackoff, RetryTransientMiddleware, Retryable, RetryableStrategy,
-};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -26,41 +22,6 @@ use tokio::sync::{Notify, RwLock, Semaphore};
 use tokio::task::JoinSet;
 
 const TERMINAL_TASK_RETENTION_SECONDS: i64 = 600;
-
-/// 对网络错误、服务端错误和限流响应执行重试的策略。
-struct CustomRetryStrategy;
-
-impl RetryableStrategy for CustomRetryStrategy {
-    /// 判断图片请求结果是否需要重试。
-    ///
-    /// # 参数
-    /// - `res`: 图片请求结果。
-    ///
-    /// # 返回
-    /// 需要重试时返回瞬时错误标记，否则返回空。
-    fn handle(
-        &self,
-        res: &Result<reqwest::Response, reqwest_middleware::Error>,
-    ) -> Option<Retryable> {
-        match res {
-            Err(reqwest_middleware::Error::Reqwest(error)) => {
-                warn!("检测到图片网络错误，将重试: {}", error);
-                Some(Retryable::Transient)
-            }
-            Err(reqwest_middleware::Error::Middleware(error)) => {
-                warn!("检测到图片中间件错误，将重试: {}", error);
-                Some(Retryable::Transient)
-            }
-            Ok(response)
-                if response.status().is_server_error() || response.status().as_u16() == 429 =>
-            {
-                warn!("检测到图片服务错误 {}，将重试", response.status());
-                Some(Retryable::Transient)
-            }
-            Ok(_) => None,
-        }
-    }
-}
 
 /// 可用于任务判重的规范化下载参数。
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -159,7 +120,8 @@ struct TaskState {
 /// 任务管理器的共享内部状态。
 struct TaskManagerInner {
     global_client: GlobalJmClient,
-    http_client: ClientWithMiddleware,
+    http_client: reqwest::Client,
+    image_cdn: Arc<ImageCdnPool>,
     task_semaphore: Arc<Semaphore>,
     image_semaphore: Arc<Semaphore>,
     queue_capacity: usize,
@@ -191,22 +153,18 @@ impl TaskManager {
     /// # 返回
     /// 创建成功时返回任务管理器，HTTP 客户端初始化失败时返回应用错误。
     pub fn new(config: &Config, global_client: GlobalJmClient) -> Result<Self, AppError> {
-        let reqwest_client = reqwest::Client::builder()
+        // 失败不在同一线路重试，由 CDN 线路池直接切换线路
+        let http_client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(60))
             .build()
             .map_err(|error| AppError::Internal(format!("创建图片 HTTP 客户端失败: {}", error)))?;
-        let retry_policy = ExponentialBackoff::builder().build_with_max_retries(3);
-        let http_client = ClientBuilder::new(reqwest_client)
-            .with(RetryTransientMiddleware::new_with_policy_and_strategy(
-                retry_policy,
-                CustomRetryStrategy,
-            ))
-            .build();
 
         Ok(Self {
             inner: Arc::new(TaskManagerInner {
                 global_client,
                 http_client,
+                image_cdn: Arc::new(ImageCdnPool::new()?),
                 task_semaphore: Arc::new(Semaphore::new(config.task_concurrency)),
                 image_semaphore: Arc::new(Semaphore::new(config.img_concurrency)),
                 queue_capacity: config.task_queue_capacity,
@@ -214,6 +172,11 @@ impl TaskManager {
                 state: RwLock::new(TaskState::default()),
             }),
         })
+    }
+
+    /// 对图片 CDN 测速并初始化线路池。
+    pub async fn init_image_cdn(&self) {
+        self.inner.image_cdn.initialize().await;
     }
 
     /// 提交普通漫画下载任务，或复用内容一致的现有任务。
@@ -756,20 +719,17 @@ impl TaskManager {
         let chapter_dir = create_download_dir(comic_id, chapter.chapter_id)?;
         let mut join_set = JoinSet::new();
         for (index, filename) in chapter.images.iter().enumerate() {
-            let url = format!(
-                "https://{}/media/photos/{}/{}",
-                self.inner.global_client.image_domain(),
-                chapter.chapter_id,
-                filename
-            );
+            let chapter_id = chapter.chapter_id;
+            let filename = filename.clone();
             let save_filename = format!("{:04}.png", index + 1);
             let save_path = chapter_dir.join(&save_filename);
             let relative_path = format!(
                 "download/{}/{}/{}",
                 comic_id, chapter.chapter_id, save_filename
             );
-            let block_num = calculate_block_num(chapter.scramble_id, chapter.chapter_id, filename);
+            let block_num = calculate_block_num(chapter.scramble_id, chapter.chapter_id, &filename);
             let http_client = self.inner.http_client.clone();
+            let image_cdn = self.inner.image_cdn.clone();
             let image_semaphore = self.inner.image_semaphore.clone();
             let cancellation_for_image = cancellation.clone();
             let task_id_for_image = task_id.to_string();
@@ -784,7 +744,9 @@ impl TaskManager {
                 if tokio::fs::metadata(&save_path).await.is_ok() {
                     return Ok((index, relative_path, save_path));
                 }
-                let image_data = download_image(&http_client, &url).await?;
+                let image_data = image_cdn
+                    .download_image(&http_client, chapter_id, &filename)
+                    .await?;
                 if cancellation_for_image.is_requested() {
                     return Err(AppError::Internal("任务已取消".to_string()));
                 }

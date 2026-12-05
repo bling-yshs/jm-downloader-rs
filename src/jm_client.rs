@@ -57,12 +57,10 @@ pub struct JmClient {
     #[allow(dead_code)]
     cookie_jar: Arc<Jar>,
     pub(crate) api_domain: String,
-    #[allow(dead_code)]
-    pub image_domain: String,
 }
 
 impl JmClient {
-    pub fn new(api_domain: String, image_domain: String) -> Self {
+    pub fn new(api_domain: String) -> Self {
         let cookie_jar = Arc::new(Jar::default());
         let reqwest_client = reqwest::Client::builder()
             .cookie_provider(cookie_jar.clone())
@@ -81,7 +79,6 @@ impl JmClient {
             client,
             cookie_jar,
             api_domain,
-            image_domain,
         }
     }
 

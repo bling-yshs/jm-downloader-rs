@@ -23,8 +23,6 @@ pub struct GlobalJmClient {
     username: String,
     /// 认证凭据 - 密码
     password: String,
-    /// 图片域名
-    pub image_domain: String,
     /// 会话状态标记（用于优化：避免频繁检查）
     session_valid: Arc<RwLock<bool>>,
 }
@@ -43,7 +41,7 @@ impl GlobalJmClient {
             .await?
             .remove(0);
         info!("选中 JM API 线路: {}", api_domain);
-        let client = JmClient::new(api_domain, config.image_domain.clone());
+        let client = JmClient::new(api_domain);
 
         // 立即执行登录
         client
@@ -56,7 +54,6 @@ impl GlobalJmClient {
             client: Arc::new(RwLock::new(client)),
             username: config.jm_username.clone(),
             password: config.jm_password.clone(),
-            image_domain: config.image_domain.clone(),
             session_valid: Arc::new(RwLock::new(true)),
         })
     }
@@ -213,7 +210,7 @@ impl GlobalJmClient {
             .take(2)
         {
             info!("尝试 JM API 备选线路: {}", domain);
-            let candidate = JmClient::new(domain.clone(), self.image_domain.clone());
+            let candidate = JmClient::new(domain.clone());
             let result = async {
                 candidate.login(&self.username, &self.password).await?;
                 request(&candidate).await
@@ -236,11 +233,6 @@ impl GlobalJmClient {
             }
         }
         Err(last_error)
-    }
-
-    /// 获取图片域名（用于构建图片 URL）
-    pub fn image_domain(&self) -> &str {
-        &self.image_domain
     }
 }
 

@@ -10,18 +10,12 @@ pub struct Config {
     pub jm_password: String,
     #[serde(default)]
     pub api_domain: Option<String>,
-    #[serde(default = "default_image_domain")]
-    pub image_domain: String,
     #[serde(default = "default_img_concurrency")]
     pub img_concurrency: usize,
     #[serde(default = "default_task_concurrency")]
     pub task_concurrency: usize,
     #[serde(default = "default_task_queue_capacity")]
     pub task_queue_capacity: usize,
-}
-
-fn default_image_domain() -> String {
-    "cdn-msp2.jmapiproxy2.cc".to_string()
 }
 
 fn default_img_concurrency() -> usize {
@@ -52,7 +46,6 @@ pub fn load_config() -> Result<Config> {
     let jm_username = read_required_env("JM_USERNAME")?;
     let jm_password = read_required_env("JM_PASSWORD")?;
     let api_domain = read_optional_env("JM_API_DOMAIN");
-    let image_domain = read_optional_env("JM_IMAGE_DOMAIN").unwrap_or_else(default_image_domain);
     let img_concurrency = read_optional_env("JM_IMG_CONCURRENCY")
         .map(|value| parse_positive_usize("JM_IMG_CONCURRENCY", &value))
         .transpose()?
@@ -70,7 +63,6 @@ pub fn load_config() -> Result<Config> {
         jm_username,
         jm_password,
         api_domain,
-        image_domain,
         img_concurrency,
         task_concurrency,
         task_queue_capacity,
