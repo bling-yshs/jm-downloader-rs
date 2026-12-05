@@ -3,6 +3,7 @@
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
 - 永远使用中文编写注释
+- 每次提交功能或修复时，将 `Cargo.toml` 的 `version` 末位加一（如 0.1.1 → 0.1.2），该版本号会显示在 Swagger 文档中
 
 ## 项目概述
 
